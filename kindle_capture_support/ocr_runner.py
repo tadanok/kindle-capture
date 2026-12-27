@@ -35,6 +35,7 @@ from kindle_capture_support.ocr_config import (
     DEFAULT_OCR_CORRECTION_PROFILES,
     DEFAULT_OCR_DICTIONARIES,
     DEFAULT_OCR_DICTIONARY_DIR,
+    DEFAULT_OCR_JOBS,
     DEFAULT_OCR_LAYOUT,
     DEFAULT_OCR_MODEL,
     DEFAULT_OCR_OVERSAMPLE_DPI,
@@ -225,6 +226,7 @@ def make_pdf_searchable(
     quality_report_path: Path | None = None,
     ocr_content_type: str = DEFAULT_OCR_CONTENT_TYPE,
     manga_text_scope: str = DEFAULT_MANGA_TEXT_SCOPE,
+    ocr_jobs: int = DEFAULT_OCR_JOBS,
 ) -> bool:
     """OCRmyPDF で検索可能 PDF を作成する。成功時は True、失敗時は False を返す。"""
     effective_correction_profiles = sorted(
@@ -312,6 +314,8 @@ def make_pdf_searchable(
 
     cmd = [
         "ocrmypdf",
+        "--jobs",
+        str(ocr_jobs),
         "-l",
         ocr_lang,
         "--tesseract-timeout=300",
@@ -340,6 +344,8 @@ def make_pdf_searchable(
         cmd.extend(
             ["--tesseract-pagesegmode", page_segmentation_modes[ocr_layout]]
         )
+    # 並列数を下げた分だけ、全体の制限時間を延ばす。
+    timeout_seconds = max(1800, 10800 // ocr_jobs)
     started_at = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="kindle-ocr-artifacts-") as artifact_value:
         artifact_dir = Path(artifact_value)
@@ -426,11 +432,14 @@ def make_pdf_searchable(
                 run_cmd,
                 capture_output=True,
                 text=True,
-                timeout=1800,
+                timeout=timeout_seconds,
                 env=ocr_environment,
             )
         except subprocess.TimeoutExpired:
-            print("  エラー: OCR 処理がタイムアウトしました (1800 秒以上)。")
+            print(
+                "  エラー: OCR 処理がタイムアウトしました "
+                f"({timeout_seconds} 秒以上)。"
+            )
             cleanup_staged_outputs()
             return False
         except FileNotFoundError:

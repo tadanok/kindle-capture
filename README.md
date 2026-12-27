@@ -100,9 +100,10 @@ python kindle_capture.py --ocr-content-type manga --manga-text-scope all
 
 既定では次のファイルを作成します。
 
-`--output` を指定しない場合、OCRした先頭5ページから書籍名を推定し、
-十分な確度がある場合は `kindle_book` の部分を書籍名に置き換えます。
-書籍名を推定できない場合は、以下の既定名を使用します。
+`--output` を指定しない場合、巻末の奥付から書籍名を推定し、`kindle_book` の部分を
+書籍名に置き換えます。奥付が見つからなければ先頭5ページから推定します。
+推定した書籍名は保存前に確認でき、誤っていれば正しい書籍名を入力できます。
+書籍名を決めない場合は、以下の既定名を使用します。
 生成物はルートを散らかさないよう、既定では `output/` にまとめます。
 
 | ファイル | 内容 |
@@ -139,6 +140,9 @@ python kindle_capture.py --ocr-layout auto
 
 # OCR速度を優先
 python kindle_capture.py --ocr-model standard
+
+# OCR中の発熱とファンの音をさらに抑える（既定はCPUコア数の半分）
+python kindle_capture.py --ocr-jobs 4
 
 # 表紙などを読み上げ用TXTから除外
 python kindle_capture.py --readaloud-skip-pages 1-2

@@ -44,6 +44,7 @@ from ocrmypdf import BoundingBox, OcrClass, OcrElement
 from kindle_capture_support.app import (
     KindleWindowLostError,
     auto_title_output_paths,
+    choose_book_title,
     confirm_output_overwrite,
     create_readaloud_text,
     detect_content_bounds,
@@ -135,6 +136,46 @@ class OutputSafetyTests(unittest.TestCase):
 
         self.assertEqual(title, "生成AI時代の検索システム")
         self.assertGreaterEqual(confidence, 0.8)
+
+    def test_prefers_colophon_title_over_misread_cover(self) -> None:
+        title, confidence = infer_book_title(
+            "アア そぎ 寧 な 解説\n教科書\f本文\f"
+            "図解 即 戦 力\nIT イン フラ の しくみ と 技術 が\n"
+            "きつ きょう かしょ\nit\nこれ 1 冊 で しっか り わか る 教科 書\n"
+            "2024 年 11 月 22 日 初版 第 1 刷 発行\n発行 所 株式 会社\n"
+            "ISBN978-4-297-14592-7\f電子 版"
+        )
+
+        self.assertEqual(
+            title, "ITインフラのしくみと技術がこれ1冊でしっかりわかる教科書"
+        )
+        self.assertGreaterEqual(confidence, 0.8)
+
+    def test_completes_colophon_title_from_running_heads(self) -> None:
+        body = "TBM2.0 テク ノロ ジー 経営 の 実践\n本文\f" * 3
+        title, _ = infer_book_title(
+            body + "TB M2.0\nテク ノロ ジー 経営 の 実践\n"
+            "2026 年 12 月 16 日 初版 第 1 刷 発行\n発行 所 株式 会社"
+        )
+
+        self.assertEqual(title, "TBM2.0テクノロジー経営の実践")
+
+    def test_title_prompt_accepts_corrects_or_declines(self) -> None:
+        with patch("kindle_capture_support.app.sys.stdin.isatty", return_value=True):
+            for answer, expected in (
+                ("", "推定"),
+                ("y", "推定"),
+                ("n", ""),
+                ("正しい/書名", "正しい 書名"),
+            ):
+                with (
+                    self.subTest(answer=answer),
+                    patch("builtins.input", return_value=answer),
+                ):
+                    self.assertEqual(choose_book_title("推定", 0.5), expected)
+        with patch("kindle_capture_support.app.sys.stdin.isatty", return_value=False):
+            self.assertEqual(choose_book_title("推定", 0.5), "")
+            self.assertEqual(choose_book_title("推定", 0.9), "推定")
 
     def test_does_not_treat_chapter_heading_as_book_title(self) -> None:
         title, confidence = infer_book_title("第1章\n本文です。")
@@ -614,8 +655,8 @@ class WorkflowSafetyTests(unittest.TestCase):
                     return_value=("書籍名", 0.9),
                 ) as infer_title,
                 patch(
-                    "kindle_capture_support.app.confirm_inferred_book_title",
-                    return_value=True,
+                    "kindle_capture_support.app.choose_book_title",
+                    return_value="書籍名",
                 ),
                 patch("kindle_capture_support.app.subprocess.run"),
             ):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import os
 from pathlib import Path
 
 
@@ -27,6 +28,8 @@ DEFAULT_OCR_LAYOUT = "horizontal"
 DEFAULT_OCR_CONTENT_TYPE = "document"
 DEFAULT_MANGA_TEXT_SCOPE = "narrative"
 DEFAULT_OCR_OVERSAMPLE_DPI = 300
+# 全コアを使うと発熱とファンの騒音が大きいため、既定では半分に抑える。
+DEFAULT_OCR_JOBS = max(1, (os.cpu_count() or 2) // 2)
 DEFAULT_PDF_TEXT_LAYER = "readaloud"
 DEFAULT_OCR_ADAPTIVE = True
 DEFAULT_FILTER_LOW_CONFIDENCE = True

@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from pathlib import Path
 from statistics import median
 from typing import cast
@@ -48,6 +49,7 @@ from kindle_capture_support.ocr_config import (
     DEFAULT_OCR_CONTENT_TYPE,
     DEFAULT_OCR_DICTIONARIES,
     DEFAULT_OCR_LANGUAGE,
+    DEFAULT_OCR_JOBS,
     DEFAULT_OCR_LAYOUT,
     DEFAULT_OCR_MODEL,
     DEFAULT_OCR_OVERSAMPLE_DPI,
@@ -63,6 +65,7 @@ from kindle_capture_support.ocr_runner import (
 
 DEFAULT_OUTPUT_NAME = "output/kindle_book.pdf"
 AUTO_TITLE_PAGE_LIMIT = 5
+COLOPHON_PAGE_LIMIT = 10
 
 # --- 依存ライブラリのチェック ---
 try:
@@ -775,11 +778,78 @@ def sanitize_book_title_for_filename(title: str, max_bytes: int = 180) -> str:
     return ""
 
 
+def _compact_japanese_spaces(text: str) -> str:
+    """Remove the spaces Tesseract inserts next to Japanese characters."""
+    return re.sub(
+        r"(?<=[^\x00-\x7f])[ \t]+|[ \t]+(?=[^\x00-\x7f])", "", text
+    ).strip()
+
+
+def infer_title_from_colophon(ocr_text: str) -> str:
+    """Return the title printed above the publication date (奥付), if found."""
+    pages = [
+        [
+            line
+            for line in map(_compact_japanese_spaces, page.splitlines())
+            if line
+        ]
+        for page in re.sub(r"\r\n?", "\n", ocr_text).split("\f")
+    ]
+    for lines in reversed(pages[-COLOPHON_PAGE_LIMIT:]):
+        if not any(re.search(r"ISBN|発行[所者人]", line) for line in lines):
+            continue
+        date_index = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if re.match(r"\d{4}年\d{1,2}月\d{1,2}日.*(?:版|刷|発行)", line)
+            ),
+            None,
+        )
+        if date_index is None:
+            continue
+
+        # ふりがなや記号の誤認識を避けるため、漢字を含む行だけを題名とみなす。
+        # 「〜が」「〜の」などで終わる行は、次の行へ続く題名として連結する。
+        title = ""
+        for line in reversed(lines[max(0, date_index - 8):date_index]):
+            if len(line) < 4 or not re.search(r"[一-鿿]", line):
+                continue
+            if re.search(r"[。：:]|(?:著|訳|編|監修)$|^(?:著者|訳者|編者)", line):
+                break
+            if not title:
+                title = line
+            elif re.search(r"[がのとをにではもやへ・、]$", line):
+                title = line + title
+            else:
+                break
+        if not title:
+            continue
+
+        # 柱 (ページ上部の書名) に、より完全な題名が繰り返されていれば採用する。
+        fuller = Counter(
+            line
+            for page in pages
+            for line in page
+            if line.endswith(title) and 0 < len(line) - len(title) <= 20
+        )
+        if fuller:
+            line, count = fuller.most_common(1)[0]
+            if count >= 3:
+                title = line
+        return sanitize_book_title_for_filename(title)
+    return ""
+
+
 def infer_book_title(
     ocr_text: str,
     page_limit: int = AUTO_TITLE_PAGE_LIMIT,
 ) -> tuple[str, float]:
-    """Infer a likely title from the first OCR pages and return it with confidence."""
+    """Infer a title from the colophon, or else from the first OCR pages."""
+    colophon_title = infer_title_from_colophon(ocr_text)
+    if colophon_title:
+        return colophon_title, 0.9
+
     pages = ocr_text.replace("\r\n", "\n").replace("\r", "\n").split("\f")
     candidates: list[tuple[float, str, bool]] = []
     excluded_patterns = (
@@ -791,7 +861,7 @@ def infer_book_title(
 
     for page_index, page in enumerate(pages[:page_limit]):
         lines = [
-            re.sub(r"\s+", " ", line).strip()
+            _compact_japanese_spaces(re.sub(r"\s+", " ", line))
             for line in page.splitlines()
         ]
         lines = [line for line in lines if line]
@@ -847,18 +917,27 @@ def infer_book_title(
     return safe_title, confidence
 
 
-def confirm_inferred_book_title(title: str, confidence: float) -> bool:
-    """Confirm an inferred title interactively; require high confidence otherwise."""
+def choose_book_title(title: str, confidence: float) -> str:
+    """Return the title to use, letting the user correct it; empty means none."""
     if not sys.stdin.isatty():
-        return confidence >= 0.8
+        return title if confidence >= 0.8 else ""
+    if title:
+        prompt = (
+            f"推定した書籍名: {title}\n"
+            "Enter で使用 / 正しい書籍名を入力 / n でリネームしない: "
+        )
+    else:
+        prompt = "書籍名を入力してください（Enter でリネームしない）: "
     try:
-        answer = input(
-            f"書籍名を「{title}」として保存しますか？ [Y/n]: "
-        ).strip().lower()
+        answer = input(prompt).strip()
     except (EOFError, KeyboardInterrupt):
-        print("\n書籍名によるリネームを行いません。")
-        return False
-    return answer in {"", "y", "yes"}
+        print()
+        return ""
+    if answer.lower() in {"n", "no"}:
+        return ""
+    if answer.lower() in {"", "y", "yes"}:
+        return title
+    return sanitize_book_title_for_filename(answer)
 
 
 def auto_title_output_paths(
@@ -1213,6 +1292,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="OCR 前に補間する最低解像度（デフォルト: 300）",
     )
     parser.add_argument(
+        "--ocr-jobs",
+        type=int,
+        default=DEFAULT_OCR_JOBS,
+        help=(
+            "OCR の並列処理数。小さいほど発熱とファンの音を抑え、"
+            f"大きいほど速い（デフォルト: CPU コア数の半分 = {DEFAULT_OCR_JOBS}）"
+        ),
+    )
+    parser.add_argument(
         "--ocr-dictionary",
         action="append",
         choices=["common", "ai", "none"],
@@ -1318,6 +1406,7 @@ def run_ocr_stage(
     print(f"  言語: {args.ocr_lang}")
     print(f"  OCR モデル: {args.ocr_model}")
     print(f"  レイアウト: {args.ocr_layout}")
+    print(f"  並列処理数: {args.ocr_jobs}")
     print(f"  OCR対象: {args.ocr_content_type}")
     if args.ocr_content_type == "manga":
         print(f"  漫画テキスト範囲: {args.manga_text_scope}")
@@ -1397,6 +1486,7 @@ def run_ocr_stage(
             quality_report_path=quality_report_output,
             ocr_content_type=args.ocr_content_type,
             manga_text_scope=args.manga_text_scope,
+            ocr_jobs=args.ocr_jobs,
         ):
             print(f"検索可能 PDF を保存しました: {searchable_output.resolve()}")
             print(f"OCR 生テキストを保存しました: {raw_text_output.resolve()}")
@@ -1488,6 +1578,8 @@ def main() -> int:
         parser.error("--page-turn-retries は 0 以上で指定してください")
     if args.pdf_dpi <= 0:
         parser.error("--pdf-dpi は 1 以上で指定してください")
+    if args.ocr_jobs <= 0:
+        parser.error("--ocr-jobs は 1 以上で指定してください")
     if args.ocr_oversample <= 0:
         parser.error("--ocr-oversample は 1 以上で指定してください")
     if args.ocr_content_type == "manga" and args.pdf_text_layer != "readaloud":
@@ -1745,9 +1837,8 @@ def main() -> int:
             try:
                 ocr_text = output_paths["ocr_text"].read_text(encoding="utf-8")
                 inferred_title, title_confidence = infer_book_title(ocr_text)
-                if inferred_title and confirm_inferred_book_title(
-                    inferred_title, title_confidence
-                ):
+                chosen_title = choose_book_title(inferred_title, title_confidence)
+                if chosen_title:
                     explicitly_named = {
                         key
                         for key, value in {
@@ -1760,15 +1851,13 @@ def main() -> int:
                     }
                     output_paths = auto_title_output_paths(
                         output_paths,
-                        inferred_title,
+                        chosen_title,
                         explicitly_named=explicitly_named,
                     )
                     output_pdf = output_paths["output"]
                     print(f"書籍名をファイル名に設定しました: {output_pdf.name}")
-                elif not inferred_title:
-                    print("書籍名を推定できなかったため、既定のファイル名を使用します。")
                 else:
-                    print("書籍名によるリネームを行いませんでした。")
+                    print("書籍名によるリネームを行わず、既定のファイル名を使用します。")
             except (OSError, UnicodeError) as error:
                 print(f"書籍名によるリネームを行えませんでした: {error}")
 
