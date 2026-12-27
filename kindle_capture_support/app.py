@@ -1743,7 +1743,7 @@ def main() -> int:
 
         if not had_errors and not output_was_explicit:
             try:
-                ocr_text = raw_text_output.read_text(encoding="utf-8")
+                ocr_text = output_paths["ocr_text"].read_text(encoding="utf-8")
                 inferred_title, title_confidence = infer_book_title(ocr_text)
                 if inferred_title and confirm_inferred_book_title(
                     inferred_title, title_confidence

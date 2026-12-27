@@ -570,6 +570,64 @@ class WorkflowSafetyTests(unittest.TestCase):
             exclude_last.assert_called_once()
             self.assertFalse(exclude_last.call_args.kwargs["requested"])
 
+    def test_default_output_is_renamed_to_inferred_title(self) -> None:
+        def fake_ocr_stage(args, input_pdf, output_paths, **kwargs) -> bool:
+            output_paths["ocr_text"].write_text("本文", encoding="utf-8")
+            return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arguments = [
+                "kindle_capture.py",
+                "--start-delay",
+                "0",
+                "--max-pages",
+                "1",
+                "--ocr-model",
+                "standard",
+                "--crop-left",
+                "0",
+                "--crop-right",
+                "0",
+            ]
+            with (
+                patch("sys.argv", arguments),
+                patch(
+                    "kindle_capture_support.app.DEFAULT_OUTPUT_NAME",
+                    str(root / "kindle_book.pdf"),
+                ),
+                patch(
+                    "kindle_capture_support.app.get_kindle_window_bounds",
+                    return_value=(0, 0, 240, 320),
+                ),
+                patch(
+                    "kindle_capture_support.app.take_screenshot",
+                    return_value=self.sample_page(),
+                ),
+                patch("kindle_capture_support.app.activate_kindle_window", return_value=True),
+                patch(
+                    "kindle_capture_support.app.run_ocr_stage",
+                    side_effect=fake_ocr_stage,
+                ),
+                patch(
+                    "kindle_capture_support.app.infer_book_title",
+                    return_value=("書籍名", 0.9),
+                ) as infer_title,
+                patch(
+                    "kindle_capture_support.app.confirm_inferred_book_title",
+                    return_value=True,
+                ),
+                patch("kindle_capture_support.app.subprocess.run"),
+            ):
+                exit_code = main()
+
+            self.assertEqual(exit_code, 0)
+            infer_title.assert_called_once_with("本文")
+            self.assertTrue((root / "書籍名.pdf").is_file())
+            self.assertTrue((root / "書籍名_ocr.txt").is_file())
+            self.assertFalse((root / "kindle_book.pdf").exists())
+            self.assertFalse((root / "kindle_tmp_pages").exists())
+
 
 class OcrDictionaryTests(unittest.TestCase):
     def test_loads_selected_dictionaries_and_deduplicates_words(self) -> None:
