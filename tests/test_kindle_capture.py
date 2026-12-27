@@ -42,6 +42,7 @@ from kindle_capture_support.ocr_runner import (
 )
 from ocrmypdf import BoundingBox, OcrClass, OcrElement
 from kindle_capture_support.app import (
+    KindleWindowLostError,
     auto_title_output_paths,
     confirm_output_overwrite,
     create_readaloud_text,
@@ -56,6 +57,7 @@ from kindle_capture_support.app import (
     resolve_output_paths,
     save_images_as_pdf,
     sanitize_book_title_for_filename,
+    wait_for_page_change,
 )
 
 
@@ -100,7 +102,7 @@ class ContentBoundsTests(unittest.TestCase):
             320,
         )
 
-    def test_explicit_margins_exclude_footer_before_bottom_detection(self) -> None:
+    def test_bottom_uses_only_explicit_margin(self) -> None:
         image = Image.new("RGB", (200, 300), "white")
         draw = ImageDraw.Draw(image)
         draw.rectangle((20, 40, 180, 249), fill="black")
@@ -114,7 +116,15 @@ class ContentBoundsTests(unittest.TestCase):
             auto_crop_ui=False,
         )
 
-        self.assertEqual(bounds, (10, 20, 185, 250))
+        self.assertEqual(bounds, (10, 20, 185, 270))
+
+    def test_short_first_page_does_not_shrink_later_pages(self) -> None:
+        image = Image.new("RGB", (1000, 1000), "white")
+        ImageDraw.Draw(image).rectangle((200, 200, 800, 600), fill="navy")
+
+        bounds = detect_content_bounds(image, header_height=0)
+
+        self.assertEqual(bounds[3], 1000)
 
 
 class OutputSafetyTests(unittest.TestCase):
@@ -409,6 +419,110 @@ class WorkflowSafetyTests(unittest.TestCase):
             exclude_last.assert_called_once()
             self.assertFalse(exclude_last.call_args.kwargs["requested"])
 
+    def test_lost_window_is_not_reported_as_unchanged_page(self) -> None:
+        page = self.sample_page()
+        with (
+            patch("kindle_capture_support.app.take_screenshot", return_value=page),
+            patch(
+                "kindle_capture_support.app.get_kindle_window_bounds",
+                return_value=None,
+            ) as bounds,
+        ):
+            with self.assertRaises(KindleWindowLostError):
+                wait_for_page_change(page, timeout=0.05, poll_interval=0.01)
+            bounds.return_value = (0, 0, 240, 320)
+            self.assertIsNone(
+                wait_for_page_change(page, timeout=0.05, poll_interval=0.01)
+            )
+
+    def test_lost_window_keeps_last_page(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "book.pdf"
+            second_page = Image.new("RGB", (240, 320), "gray")
+            with (
+                patch(
+                    "sys.argv",
+                    [
+                        "kindle_capture.py",
+                        "--no-searchable",
+                        "--start-delay",
+                        "0",
+                        "--output",
+                        str(output),
+                    ],
+                ),
+                patch(
+                    "kindle_capture_support.app.get_kindle_window_bounds",
+                    return_value=(0, 0, 240, 320),
+                ),
+                patch(
+                    "kindle_capture_support.app.take_screenshot",
+                    return_value=self.sample_page(),
+                ),
+                patch("kindle_capture_support.app.activate_kindle_window"),
+                patch(
+                    "kindle_capture_support.app.try_turn_page_and_wait",
+                    side_effect=[second_page, KindleWindowLostError()],
+                ),
+                patch("kindle_capture_support.app.subprocess.run"),
+            ):
+                self.assertEqual(main(), 0)
+
+            with pikepdf.open(output) as pdf:
+                self.assertEqual(len(pdf.pages), 2)
+
+    def test_ocr_only_runs_without_capture_and_keeps_input(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory).resolve() / "本.pdf"
+            source.write_bytes(b"input")
+            with (
+                patch(
+                    "sys.argv",
+                    [
+                        "kindle_capture.py",
+                        "--ocr-only",
+                        str(source),
+                        "--ocr-model",
+                        "standard",
+                    ],
+                ),
+                patch(
+                    "kindle_capture_support.app.get_kindle_window_bounds"
+                ) as bounds,
+                patch("builtins.input") as prompt,
+                patch(
+                    "kindle_capture_support.app.make_pdf_searchable",
+                    return_value=True,
+                ) as ocr,
+                patch(
+                    "kindle_capture_support.app.create_readaloud_text",
+                    return_value=True,
+                ),
+                patch("kindle_capture_support.app.subprocess.run"),
+            ):
+                self.assertEqual(main(), 0)
+
+            bounds.assert_not_called()
+            prompt.assert_not_called()
+            self.assertEqual(ocr.call_args.args[0], source)
+            self.assertEqual(
+                ocr.call_args.args[1], source.with_name("本_searchable.pdf")
+            )
+            self.assertEqual(source.read_bytes(), b"input")
+
+    def test_ocr_only_rejects_conflicting_options(self) -> None:
+        for extra in (["--output", "x.pdf"], ["--no-searchable"], []):
+            with (
+                self.subTest(extra=extra),
+                patch(
+                    "sys.argv",
+                    ["kindle_capture.py", "--ocr-only", "/missing.pdf", *extra],
+                ),
+                patch("sys.stderr"),
+                self.assertRaises(SystemExit),
+            ):
+                main()
+
     def test_ocr_failure_returns_partial_failure_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "book.pdf"
@@ -559,6 +673,21 @@ class ReadaloudTextTests(unittest.TestCase):
         cleaned = normalize_ocr_text_for_reading(raw_text)
 
         self.assertEqual(cleaned, "日本語の文章です。\n\n次のページです。\n")
+
+    def test_keeps_coincidental_edge_lines_but_removes_running_headers(self) -> None:
+        pages = [
+            f"第{number // 20}章の見出し\n固有の行{number}\n中の行{number}\n"
+            f"別の行{number}\n終わりの行{number}"
+            for number in range(100)
+        ]
+        for number in (10, 80):
+            pages[number] = "偶然同じ行\nそうですか。\n" + pages[number]
+
+        cleaned = normalize_ocr_text_for_reading("\f".join(pages))
+
+        self.assertEqual(cleaned.count("偶然同じ行"), 2)
+        self.assertEqual(cleaned.count("そうですか。"), 2)
+        self.assertNotIn("第1章の見出し", cleaned)
 
     def test_preserves_english_word_spaces_and_joins_hyphenation(self) -> None:
         raw_text = "This is an exam-\nple.\n\nSecond paragraph."
@@ -1040,6 +1169,46 @@ class PdfTextLayerTests(unittest.TestCase):
         self.assertTrue(all(not line.children for line in figure_lines))
         self.assertEqual(stray_symbol.children, [])
         self.assertNotEqual(after.children, [])
+
+    def test_keeps_prose_between_colored_lines_and_reports_removed_labels(
+        self,
+    ) -> None:
+        image = Image.new("RGB", (600, 800), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((40, 240, 560, 270), fill=(180, 240, 210))
+        draw.rectangle((40, 430, 560, 460), fill=(180, 240, 210))
+
+        def body(text: str, top: float, right: float = 550) -> OcrElement:
+            return self.make_line(text, 0.95, top, left=50, right=right)
+
+        prose = [
+            body("これは範囲の前に配置された通常の説明本文です。", 100),
+            body("モバイルネットワークは、過去数十年にわたって大きく進", 320),
+            body("化しました。", 348, right=170),
+            body("管理などの機能を提供します。", 390, right=180),
+            body("これは範囲の後に配置された通常の説明本文です。", 650),
+        ]
+        labels = [
+            self.make_line("Node A", 0.80, 245),
+            self.make_line("Node B", 0.80, 435),
+        ]
+        page = OcrElement(
+            ocr_class=OcrClass.PAGE,
+            bbox=BoundingBox(0, 0, 600, 800),
+            children=[
+                OcrElement(
+                    ocr_class=OcrClass.PARAGRAPH,
+                    children=[prose[0], labels[0], *prose[1:4], labels[1], prose[4]],
+                )
+            ],
+        )
+        removed_texts: list[str] = []
+
+        removed = filter_figure_lines(page, image, removed_texts)
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(removed_texts, ["Node A", "Node B"])
+        self.assertTrue(all(line.children for line in prose))
 
     def test_filters_sparse_screenshot_labels_but_preserves_body(self) -> None:
         image = Image.new("RGB", (600, 900), "white")

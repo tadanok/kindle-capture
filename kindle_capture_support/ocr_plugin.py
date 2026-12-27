@@ -1281,12 +1281,74 @@ def detect_figure_regions(
     return regions
 
 
-def filter_figure_lines(page: OcrElement, image: Image.Image) -> int:
-    """Remove OCR lines positioned inside detected figure regions."""
+def _is_prose_line(line: OcrElement, image_width: int) -> bool:
+    """Return whether a line reads like body text rather than a figure label."""
+    if line.bbox is None:
+        return False
+    item = _line_metrics(line)
+    text = str(item["text"])
+    characters = int(item["characters"])
+    if (
+        float(item["confidence"]) < 0.7
+        or float(item["suspicious_ratio"]) > 0.12
+    ):
+        return False
+    # 図のラベルは名詞の羅列になりやすく、文章は助詞や活用でひらがなが増える。
+    hiragana = len(re.findall(r"[\u3041-\u3096]", text))
+    # 段落の最終行は短くなるため、句点で終わる文は幅を問わず残す。
+    if characters >= 8 and text.endswith("。") and hiragana / characters >= 0.25:
+        return True
+    if characters < 18 or line.bbox.width < image_width * 0.3:
+        return False
+    if hiragana / characters >= 0.25:
+        return True
+    return len(re.findall(r"\b[a-z]{2,}\b", text)) >= 6
+
+
+def _continues_prose_line(line: OcrElement, previous: OcrElement) -> bool:
+    """Return whether a short line is the wrapped end of the prose line above."""
+    if line.bbox is None or previous.bbox is None:
+        return False
+    if re.search(r"[。！？!?]$", str(_line_metrics(previous)["text"])):
+        return False
+    item = _line_metrics(line)
+    height = previous.bbox.height
+    return (
+        float(item["confidence"]) >= 0.7
+        and bool(re.search(r"[\u3041-\u3096]|[。.]$", str(item["text"])))
+        and height * 0.6 <= line.bbox.height <= height * 1.6
+        and -height * 0.5 <= line.bbox.top - previous.bbox.bottom <= height * 1.5
+        and abs(line.bbox.left - previous.bbox.left) <= height * 2
+    )
+
+
+def filter_figure_lines(
+    page: OcrElement,
+    image: Image.Image,
+    removed_texts: list[str] | None = None,
+) -> int:
+    """Remove figure labels inside detected regions while keeping prose.
+
+    A detected region spans the full page width, so body text between two
+    colored lines can fall inside it. Removed text is appended to
+    ``removed_texts`` so that the quality report can show what was dropped.
+    """
     regions = detect_figure_regions(page, image)
+    if not regions:
+        return 0
+    lines = sorted(
+        (line for line in page.lines if _line_words(line) and line.bbox is not None),
+        key=lambda line: line.bbox.top if line.bbox else 0.0,
+    )
     removed = 0
-    for line in page.lines:
-        if not _line_words(line) or line.bbox is None:
+    previous_prose: OcrElement | None = None
+    for line in lines:
+        assert line.bbox is not None
+        if _is_prose_line(line, image.width) or (
+            previous_prose is not None
+            and _continues_prose_line(line, previous_prose)
+        ):
+            previous_prose = line
             continue
         center_y = (line.bbox.top + line.bbox.bottom) / 2
         inside_region = any(top <= center_y <= bottom for top, bottom in regions)
@@ -1302,6 +1364,8 @@ def filter_figure_lines(page: OcrElement, image: Image.Image) -> int:
             )
         )
         if inside_region or near_region_noise:
+            if removed_texts is not None:
+                removed_texts.append(str(item["text"]))
             line.children = []
             removed += 1
     return removed
@@ -1852,6 +1916,7 @@ class ReadaloudTesseractEngine(TesseractOcrEngine):
         ):
             removed_lines = filter_low_confidence_lines(page)
         figure_lines = 0
+        filtered_figure_texts: list[str] = []
         filtered_list_markers: list[dict[str, object]] = []
         with Image.open(input_file) as input_image:
             input_rgb = input_image.convert("RGB")
@@ -1865,6 +1930,7 @@ class ReadaloudTesseractEngine(TesseractOcrEngine):
                 figure_lines = filter_figure_lines(
                     page,
                     input_rgb,
+                    removed_texts=filtered_figure_texts,
                 )
             if not environment_flag(
                 OCR_INCLUDE_LIST_MARKERS_ENV,
@@ -1929,6 +1995,7 @@ class ReadaloudTesseractEngine(TesseractOcrEngine):
             "manga_regions_detected": manga_regions_detected,
             "manga_regions_accepted": manga_regions_accepted,
             "filtered_figure_lines": figure_lines,
+            "filtered_figure_texts": filtered_figure_texts,
             "filtered_list_marker_count": len(filtered_list_markers),
             "filtered_list_markers": filtered_list_markers,
             "reordered_elements": reordered_elements,

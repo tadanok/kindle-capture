@@ -113,6 +113,10 @@ python kindle_capture.py --ocr-content-type manga --manga-text-scope all
 | `output/kindle_book_readaloud.txt` | 読み上げ向けに整形したテキスト |
 | `output/kindle_book_ocr_quality.json` | ページ別のOCR品質と要確認候補 |
 
+図表内の文字は既定で読み上げ用テキストと検索可能PDFから除外します。除外した文字は
+`kindle_book_ocr_quality.json` のページごとの `filtered_figure_texts` で確認できます。
+すべて残す場合は `--include-figure-text` を指定してください。
+
 OCRの品質スコアは確認ページを選ぶための目安であり、文字の正しさを保証するものではありません。
 
 ## よく使うオプション
@@ -120,6 +124,9 @@ OCRの品質スコアは確認ページを選ぶための目安であり、文�
 ```zsh
 # OCRを使わずPDFだけ作成
 python kindle_capture.py --no-searchable
+
+# キャプチャせず、作成済みの通常PDFにOCRだけをやり直す
+python kindle_capture.py --ocr-only output/kindle_book.pdf
 
 # 最後のページを残す
 python kindle_capture.py --keep-last-page

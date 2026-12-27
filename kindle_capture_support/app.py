@@ -10,6 +10,7 @@ kindle_capture.py — Kindle for Mac を自動スクリーンショットして 
     python kindle_capture.py --keep-images      # 中間 PNG を残す
     python kindle_capture.py --no-searchable    # OCR とテキスト出力を省略
     python kindle_capture.py --ocr-layout vertical --ocr-lang jpn_vert
+    python kindle_capture.py --ocr-only output/本.pdf  # OCR だけやり直す
     python kindle_capture.py --page-turn-method key  # 下矢印キーでページ送り
 
 事前に必要な権限（システム設定 > プライバシーとセキュリティ）:
@@ -29,7 +30,6 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections import Counter
 from pathlib import Path
 from statistics import median
 from typing import cast
@@ -95,6 +95,10 @@ except ImportError:
 # フェイルセーフ: マウスを左上隅に動かすと即停止
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.05
+
+
+class KindleWindowLostError(RuntimeError):
+    """Raised when the Kindle window disappears while waiting for a page."""
 
 
 # ──────────────────────────────────────────
@@ -259,7 +263,6 @@ def detect_dark_right_ui_boundary(
 
 def detect_content_bounds(
     img: Image.Image,
-    tolerance: int = 15,
     header_height: int | None = None,
     crop_left: int = 50,
     crop_right: int = 50,
@@ -271,29 +274,16 @@ def detect_content_bounds(
 
     - 上端: タイトルバーと本文の境界を画像から検出する
     - 左右端: 指定幅に加え、暗い Kindle UI 帯を自動検出して除外する
-    - 下端: 下から全行走査して最初の非背景行を探し、指定された幅を追加で切り取る
+    - 下端: 指定された幅だけを切り取る
 
     Returns: (left, top, right, bottom) PIL crop box
     """
     w, h = img.size
-    pixels = img.load()
-    assert pixels is not None
-
-    def max_diff(p1, p2) -> int:
-        return max(abs(int(p1[c]) - int(p2[c])) for c in range(3))
-
-    step = max(1, min(w, h) // 80)
 
     # macOS のタイトルバーは端末・表示倍率・Kindle の表示状態で高さが変わる。
     # 手動指定がなければ、上部の横方向の境界から本文の開始位置を検出する。
     top = header_height if header_height is not None else detect_header_bottom(img)
     top = max(0, min(top, h - 1))
-
-    # 背景色: コンテンツ上端の左端からサンプリング
-    bg = pixels[0, top]
-
-    def is_bg(pixel) -> bool:
-        return max_diff(pixel, bg) <= tolerance
 
     detected_left = (
         detect_dark_left_ui_boundary(img, top=top) if auto_crop_ui else 0
@@ -304,14 +294,9 @@ def detect_content_bounds(
     left = max(0, min(max(crop_left, detected_left), w - 1))
     right = max(left + 1, min(w - crop_right, detected_right, w))
 
-    # 指定された下余白を先に除き、その範囲内で最後の非背景行を探す。
-    bottom_limit = max(top + 1, h - crop_bottom)
-    bottom = bottom_limit
-    for y in range(bottom_limit - 1, max(top, h // 2), -1):
-        xs = range(left, right, step)
-        if any(not is_bg(pixels[x, y]) for x in xs):
-            bottom = y + 1
-            break
+    # この範囲は全ページに使うため、最初のページの余白に合わせて下端を詰めない。
+    # 詰めると、余白の多い表紙から始めたときに以降の本文の下部が欠ける。
+    bottom = max(top + 1, h - crop_bottom)
 
     return (left, top, right, bottom)
 
@@ -480,16 +465,21 @@ def wait_for_page_change(
 
     アニメーション途中で返さないよう、変化検出後も連続して同じフレームが
     stable_count 回続くまで待機する。
+
+    変化を確認できないままウィンドウが見つからなくなった場合は、最終ページと
+    区別するため KindleWindowLostError を送出する。
     """
     deadline = time.monotonic() + timeout
     last_img: Image.Image | None = None
     stable = 0
+    window_missing = False
 
     while time.monotonic() < deadline:
         time.sleep(poll_interval)
         bounds = get_kindle_window_bounds()
+        window_missing = not bounds
         if not bounds:
-            return None
+            continue  # 一時的な消失の可能性があるため、期限までは待つ
         img = take_screenshot(bounds)
         if content_box is not None:
             img = img.crop(content_box)
@@ -509,6 +499,8 @@ def wait_for_page_change(
                 last_img = img
                 stable = 1
 
+    if last_img is None and window_missing:
+        raise KindleWindowLostError
     return last_img  # タイムアウト時も変化があれば返す
 
 
@@ -575,33 +567,61 @@ def parse_page_ranges(value: str) -> set[int]:
 
 
 
+REPEATED_EDGE_WINDOW = 5
+REPEATED_EDGE_MINIMUM = 3
+
+
 def _remove_repeated_page_edges(pages: list[str]) -> list[str]:
-    """複数ページで繰り返される先頭・末尾行をヘッダー／フッターとして除く。"""
+    """近くのページで繰り返される先頭・末尾行をヘッダー／フッターとして除く。
+
+    本文の短い文が離れたページで偶然一致しても消さないよう、前後
+    REPEATED_EDGE_WINDOW ページ以内の同じ側に REPEATED_EDGE_MINIMUM 回以上
+    現れる行だけを対象にする。句点などで終わる行は本文とみなして残す。
+    """
     if len(pages) < 2:
         return pages
 
-    edge_counts: Counter[str] = Counter()
-    page_lines: list[list[str]] = []
-    for page in pages:
-        lines = [line.strip() for line in page.splitlines()]
-        page_lines.append(lines)
-        candidates = {
-            line
-            for line in lines[:2] + lines[-2:]
-            if 4 <= len(line) <= 80 and not PAGE_NUMBER_RE.fullmatch(line)
-        }
-        edge_counts.update(candidates)
+    page_lines = [
+        [line.strip() for line in page.splitlines()] for page in pages
+    ]
 
-    repeated = {line for line, count in edge_counts.items() if count >= 2}
+    def edge_indexes(lines: list[str]) -> dict[str, set[int]]:
+        count = len(lines)
+        return {
+            "top": set(range(min(2, count))),
+            "bottom": set(range(max(0, count - 2), count)),
+        }
+
+    occurrences: dict[tuple[str, str], set[int]] = {}
+    for page_index, lines in enumerate(page_lines):
+        for side, indexes in edge_indexes(lines).items():
+            for index in indexes:
+                line = lines[index]
+                if (
+                    4 <= len(line) <= 80
+                    and not PAGE_NUMBER_RE.fullmatch(line)
+                    and not re.search(r"[。！？!?」』]$", line)
+                ):
+                    occurrences.setdefault((side, line), set()).add(page_index)
+
+    minimum = min(REPEATED_EDGE_MINIMUM, len(pages))
     cleaned_pages: list[str] = []
-    for lines in page_lines:
-        last_edge_index = max(0, len(lines) - 2)
+    for page_index, lines in enumerate(page_lines):
+        removed_indexes = {
+            index
+            for side, indexes in edge_indexes(lines).items()
+            for index in indexes
+            if sum(
+                abs(other - page_index) <= REPEATED_EDGE_WINDOW
+                for other in occurrences.get((side, lines[index]), ())
+            )
+            >= minimum
+        }
         cleaned_pages.append(
             "\n".join(
                 line
                 for index, line in enumerate(lines)
-                if line not in repeated
-                or (index >= 2 and index < last_edge_index)
+                if index not in removed_indexes
             )
         )
     return cleaned_pages
@@ -1026,6 +1046,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="出力 PDF ファイル名（デフォルト: output/kindle_book.pdf）",
     )
     parser.add_argument(
+        "--ocr-only",
+        default="",
+        metavar="PDF",
+        help=(
+            "キャプチャを行わず、作成済みの通常 PDF に OCR だけを実行する"
+            "（出力名は指定した PDF 名から決定）"
+        ),
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="既存の出力ファイルを明示的に上書きする",
@@ -1271,9 +1300,173 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_ocr_stage(
+    args: argparse.Namespace,
+    input_pdf: Path,
+    output_paths: dict[str, Path],
+    ocr_dictionaries: list[str],
+    correction_profiles: list[str],
+    readaloud_skip_pages: set[int],
+) -> bool:
+    """Create the searchable PDF, texts, and quality report from a PDF."""
+    succeeded = True
+    searchable_output = output_paths["searchable"]
+    raw_text_output = output_paths["ocr_text"]
+    readaloud_output = output_paths["readaloud"]
+    quality_report_output = output_paths["quality"]
+    print("\n検索可能 PDF を作成中...")
+    print(f"  言語: {args.ocr_lang}")
+    print(f"  OCR モデル: {args.ocr_model}")
+    print(f"  レイアウト: {args.ocr_layout}")
+    print(f"  OCR対象: {args.ocr_content_type}")
+    if args.ocr_content_type == "manga":
+        print(f"  漫画テキスト範囲: {args.manga_text_scope}")
+    print(f"  PDF テキスト層: {args.pdf_text_layer}")
+    print(
+        "  専門用語辞書: "
+        + (
+            ", ".join(ocr_dictionaries)
+            if ocr_dictionaries
+            else "無効"
+        )
+    )
+    print(
+        "  OCR補正: "
+        + ("有効" if args.ocr_corrections_enabled else "無効")
+    )
+    print(
+        "  OCR補正プロファイル: "
+        + (
+            ", ".join(correction_profiles)
+            if correction_profiles
+            else "無効"
+        )
+    )
+    print(
+        "  図表内テキスト: "
+        + ("含める" if args.include_figure_text else "除外")
+    )
+    print(
+        "  リスト記号: "
+        + ("含める" if args.include_list_markers else "除外")
+    )
+    custom_text_layer = args.pdf_text_layer == "readaloud"
+    if not custom_text_layer and (
+        args.ocr_adaptive
+        or args.filter_low_confidence
+        or args.ocr_corrections_enabled
+        or not args.include_figure_text
+        or not args.include_list_markers
+    ):
+        print(
+            "  注: standard テキスト層では選択的再OCRと"
+            "低信頼ノイズ除去、OCR補正、"
+            "図表内テキスト除外、リスト記号除外を適用しません。"
+        )
+    if readaloud_skip_pages:
+        page_list = ", ".join(
+            str(page) for page in sorted(readaloud_skip_pages)
+        )
+        print(f"  読み上げ除外ページ: {page_list}")
+
+    with tempfile.TemporaryDirectory(
+        prefix="kindle-readaloud-source-"
+    ) as filtered_directory:
+        filtered_text_output = (
+            Path(filtered_directory) / "filtered_ocr.txt"
+        )
+        if make_pdf_searchable(
+            input_pdf,
+            searchable_output,
+            raw_text_output,
+            args.ocr_lang,
+            ocr_layout=args.ocr_layout,
+            oversample_dpi=args.ocr_oversample,
+            readaloud_text_layer=custom_text_layer,
+            ocr_model=args.ocr_model,
+            tessdata_best_dir=args.tessdata_best_dir,
+            adaptive_ocr=args.ocr_adaptive,
+            filter_low_confidence=args.filter_low_confidence,
+            ocr_corrections_enabled=args.ocr_corrections_enabled,
+            include_figure_text=args.include_figure_text,
+            include_list_markers=args.include_list_markers,
+            correction_profiles=correction_profiles,
+            ocr_dictionaries=ocr_dictionaries,
+            ocr_user_word_paths=args.ocr_user_words,
+            filtered_text_path=filtered_text_output,
+            quality_report_path=quality_report_output,
+            ocr_content_type=args.ocr_content_type,
+            manga_text_scope=args.manga_text_scope,
+        ):
+            print(f"検索可能 PDF を保存しました: {searchable_output.resolve()}")
+            print(f"OCR 生テキストを保存しました: {raw_text_output.resolve()}")
+            print(
+                f"OCR 品質レポートを保存しました: "
+                f"{quality_report_output.resolve()}"
+            )
+            readaloud_source = (
+                filtered_text_output
+                if filtered_text_output.exists()
+                else raw_text_output
+            )
+            if create_readaloud_text(
+                readaloud_source,
+                readaloud_output,
+                skip_pages=readaloud_skip_pages,
+            ):
+                print(
+                    f"読み上げ用 TXT を保存しました: "
+                    f"{readaloud_output.resolve()}"
+                )
+            else:
+                succeeded = False
+        else:
+            succeeded = False
+            print("検索可能 PDF の作成に失敗しました。")
+            print(
+                "  対処: ocrmypdf と Tesseract の言語データを"
+                "確認してください。"
+            )
+            print(
+                "  OCRmyPDF: python -m pip install -r requirements.txt\n"
+                "  外部ツール: brew install ghostscript tesseract-lang\n"
+                "  高精度モデル: "
+                "python -m kindle_capture_support.install_ocr_models"
+            )
+    return succeeded
+
+
+def notify_completion(status_label: str, detail: str) -> None:
+    """Show the completion dialog without interpreting names as AppleScript."""
+    subprocess.run(
+        [
+            "osascript",
+            "-e",
+            "on run argv",
+            "-e",
+            "display dialog (item 1 of argv) buttons {\"OK\"} "
+            "default button \"OK\" with title \"kindle-capture\"",
+            "-e",
+            "end run",
+            f"{status_label}\n{detail}",
+        ],
+        capture_output=True,
+    )
+
+
 def main() -> int:
     parser = build_argument_parser()
     args = parser.parse_args()
+
+    ocr_only_pdf: Path | None = None
+    if args.ocr_only:
+        if args.output is not None:
+            parser.error("--ocr-only と --output は併用できません")
+        if not args.searchable:
+            parser.error("--ocr-only と --no-searchable は併用できません")
+        ocr_only_pdf = Path(args.ocr_only).expanduser().resolve()
+        if not ocr_only_pdf.is_file():
+            parser.error(f"--ocr-only の PDF が見つかりません: {ocr_only_pdf}")
 
     numeric_options = {
         "--crop-left": args.crop_left,
@@ -1340,7 +1533,7 @@ def main() -> int:
     try:
         output_was_explicit = args.output is not None
         output_paths = resolve_output_paths(
-            output=args.output or DEFAULT_OUTPUT_NAME,
+            output=str(ocr_only_pdf or args.output or DEFAULT_OUTPUT_NAME),
             searchable=args.searchable,
             searchable_output=args.searchable_output,
             ocr_text_output=args.ocr_text_output,
@@ -1349,7 +1542,13 @@ def main() -> int:
         )
     except ValueError as error:
         parser.error(str(error))
-    if not confirm_output_overwrite(output_paths, overwrite=args.overwrite):
+    # --ocr-only の通常 PDF は入力であり、上書きしない。
+    written_paths = {
+        name: path
+        for name, path in output_paths.items()
+        if ocr_only_pdf is None or name != "output"
+    }
+    if not confirm_output_overwrite(written_paths, overwrite=args.overwrite):
         return 0
     if args.searchable and args.ocr_model == "best":
         try:
@@ -1372,6 +1571,22 @@ def main() -> int:
             )
         except FileNotFoundError as error:
             parser.error(str(error))
+
+    if ocr_only_pdf is not None:
+        succeeded = run_ocr_stage(
+            args,
+            ocr_only_pdf,
+            output_paths,
+            ocr_dictionaries=ocr_dictionaries,
+            correction_profiles=correction_profiles,
+            readaloud_skip_pages=readaloud_skip_pages,
+        )
+        print("\n完了！" if succeeded else "\nOCR の出力作成に失敗しました。")
+        notify_completion(
+            "OCR完了" if succeeded else "OCR失敗",
+            ocr_only_pdf.name,
+        )
+        return 0 if succeeded else 1
 
     output_paths["output"].parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = output_paths["output"].parent / "kindle_tmp_pages"
@@ -1486,6 +1701,12 @@ def main() -> int:
 
             img = new_img
 
+    except KindleWindowLostError:
+        print(
+            f"\n\nKindle ウィンドウが見つからなくなったため中断しました"
+            f"（{page_num} ページ取得済み）。"
+        )
+        stopped_early = True
     except (KeyboardInterrupt, pyautogui.FailSafeException):
         print(f"\n\n中断しました（{page_num} ページ取得済み）。")
         stopped_early = True
@@ -1511,129 +1732,14 @@ def main() -> int:
 
     # ── OCR による検索可能 PDF 作成 ──
     if args.searchable:
-        searchable_output = output_paths["searchable"]
-        raw_text_output = output_paths["ocr_text"]
-        readaloud_output = output_paths["readaloud"]
-        quality_report_output = output_paths["quality"]
-        print(f"\n検索可能 PDF を作成中...")
-        print(f"  言語: {args.ocr_lang}")
-        print(f"  OCR モデル: {args.ocr_model}")
-        print(f"  レイアウト: {args.ocr_layout}")
-        print(f"  OCR対象: {args.ocr_content_type}")
-        if args.ocr_content_type == "manga":
-            print(f"  漫画テキスト範囲: {args.manga_text_scope}")
-        print(f"  PDF テキスト層: {args.pdf_text_layer}")
-        print(
-            "  専門用語辞書: "
-            + (
-                ", ".join(ocr_dictionaries)
-                if ocr_dictionaries
-                else "無効"
-            )
+        had_errors = not run_ocr_stage(
+            args,
+            output_pdf,
+            output_paths,
+            ocr_dictionaries=ocr_dictionaries,
+            correction_profiles=correction_profiles,
+            readaloud_skip_pages=readaloud_skip_pages,
         )
-        print(
-            "  OCR補正: "
-            + ("有効" if args.ocr_corrections_enabled else "無効")
-        )
-        print(
-            "  OCR補正プロファイル: "
-            + (
-                ", ".join(correction_profiles)
-                if correction_profiles
-                else "無効"
-            )
-        )
-        print(
-            "  図表内テキスト: "
-            + ("含める" if args.include_figure_text else "除外")
-        )
-        print(
-            "  リスト記号: "
-            + ("含める" if args.include_list_markers else "除外")
-        )
-        custom_text_layer = args.pdf_text_layer == "readaloud"
-        if not custom_text_layer and (
-            args.ocr_adaptive
-            or args.filter_low_confidence
-            or args.ocr_corrections_enabled
-            or not args.include_figure_text
-            or not args.include_list_markers
-        ):
-            print(
-                "  注: standard テキスト層では選択的再OCRと"
-                "低信頼ノイズ除去、OCR補正、"
-                "図表内テキスト除外、リスト記号除外を適用しません。"
-            )
-        if readaloud_skip_pages:
-            page_list = ", ".join(
-                str(page) for page in sorted(readaloud_skip_pages)
-            )
-            print(f"  読み上げ除外ページ: {page_list}")
-
-        with tempfile.TemporaryDirectory(
-            prefix="kindle-readaloud-source-"
-        ) as filtered_directory:
-            filtered_text_output = (
-                Path(filtered_directory) / "filtered_ocr.txt"
-            )
-            if make_pdf_searchable(
-                output_pdf,
-                searchable_output,
-                raw_text_output,
-                args.ocr_lang,
-                ocr_layout=args.ocr_layout,
-                oversample_dpi=args.ocr_oversample,
-                readaloud_text_layer=custom_text_layer,
-                ocr_model=args.ocr_model,
-                tessdata_best_dir=args.tessdata_best_dir,
-                adaptive_ocr=args.ocr_adaptive,
-                filter_low_confidence=args.filter_low_confidence,
-                ocr_corrections_enabled=args.ocr_corrections_enabled,
-                include_figure_text=args.include_figure_text,
-                include_list_markers=args.include_list_markers,
-                correction_profiles=correction_profiles,
-                ocr_dictionaries=ocr_dictionaries,
-                ocr_user_word_paths=args.ocr_user_words,
-                filtered_text_path=filtered_text_output,
-                quality_report_path=quality_report_output,
-                ocr_content_type=args.ocr_content_type,
-                manga_text_scope=args.manga_text_scope,
-            ):
-                print(f"検索可能 PDF を保存しました: {searchable_output.resolve()}")
-                print(f"OCR 生テキストを保存しました: {raw_text_output.resolve()}")
-                print(
-                    f"OCR 品質レポートを保存しました: "
-                    f"{quality_report_output.resolve()}"
-                )
-                readaloud_source = (
-                    filtered_text_output
-                    if filtered_text_output.exists()
-                    else raw_text_output
-                )
-                if create_readaloud_text(
-                    readaloud_source,
-                    readaloud_output,
-                    skip_pages=readaloud_skip_pages,
-                ):
-                    print(
-                        f"読み上げ用 TXT を保存しました: "
-                        f"{readaloud_output.resolve()}"
-                    )
-                else:
-                    had_errors = True
-            else:
-                had_errors = True
-                print("検索可能 PDF の作成に失敗しました。")
-                print(
-                    "  対処: ocrmypdf と Tesseract の言語データを"
-                    "確認してください。"
-                )
-                print(
-                    "  OCRmyPDF: python -m pip install -r requirements.txt\n"
-                    "  外部ツール: brew install ghostscript tesseract-lang\n"
-                    "  高精度モデル: "
-                    "python -m kindle_capture_support.install_ocr_models"
-                )
 
         if not had_errors and not output_was_explicit:
             try:
@@ -1681,16 +1787,8 @@ def main() -> int:
     else:
         print("\n完了！")
 
-    # ── 完了通知ポップアップ ──
-    status_label = "一部失敗" if had_errors else "キャプチャ完了"
-    msg = f"{status_label}\\n{len(image_paths)} ページ → {output_pdf.name}"
-    subprocess.run(
-        [
-            "osascript",
-            "-e",
-            f'display dialog "{msg}" buttons {{"OK"}} default button "OK" '
-            'with title "kindle-capture"',
-        ],
-        capture_output=True,
+    notify_completion(
+        "一部失敗" if had_errors else "キャプチャ完了",
+        f"{len(image_paths)} ページ → {output_pdf.name}",
     )
     return 1 if had_errors else 0
