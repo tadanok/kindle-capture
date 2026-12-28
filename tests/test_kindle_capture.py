@@ -1,4 +1,7 @@
 import hashlib
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,8 +40,10 @@ from kindle_capture_support.ocr_config import expand_correction_profiles
 from kindle_capture_support import install_ocr_models
 from kindle_capture_support.ocr_runner import (
     find_post_ocr_candidates,
+    format_ocr_progress,
     load_ocr_user_words,
     resolve_best_tessdata_dir,
+    run_with_ocr_progress,
 )
 from ocrmypdf import BoundingBox, OcrClass, OcrElement
 from kindle_capture_support.app import (
@@ -668,6 +673,43 @@ class WorkflowSafetyTests(unittest.TestCase):
             self.assertTrue((root / "書籍名_ocr.txt").is_file())
             self.assertFalse((root / "kindle_book.pdf").exists())
             self.assertFalse((root / "kindle_tmp_pages").exists())
+
+
+class OcrProgressTests(unittest.TestCase):
+    def test_formats_pages_elapsed_and_remaining_time(self) -> None:
+        self.assertEqual(
+            format_ocr_progress(50, 200, 65),
+            "  OCR 50/200 ページ (25%)  経過 1分05秒  残り約 3分15秒",
+        )
+        self.assertNotIn("残り", format_ocr_progress(1, 200, 5))
+        self.assertIn("仕上げ中", format_ocr_progress(200, 200, 65))
+        self.assertEqual(
+            format_ocr_progress(0, 0, 5), "  OCR 処理中... 経過 5秒"
+        )
+
+    def test_returns_process_result_and_enforces_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_with_ocr_progress(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stderr.write('x' * 200000); sys.exit(3)",
+                ],
+                dict(os.environ),
+                30,
+                Path(directory),
+                1,
+            )
+            self.assertEqual(result.returncode, 3)
+            self.assertEqual(len(result.stderr), 200000)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_with_ocr_progress(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    dict(os.environ),
+                    0.5,
+                    Path(directory),
+                    1,
+                )
 
 
 class OcrDictionaryTests(unittest.TestCase):

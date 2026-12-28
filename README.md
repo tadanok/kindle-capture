@@ -118,6 +118,8 @@ python kindle_capture.py --ocr-content-type manga --manga-text-scope all
 `kindle_book_ocr_quality.json` のページごとの `filtered_figure_texts` で確認できます。
 すべて残す場合は `--include-figure-text` を指定してください。
 
+OCR中は、処理済みのページ数、経過時間、残り時間の目安を表示します。
+
 OCRの品質スコアは確認ページを選ぶための目安であり、文字の正しさを保証するものではありません。
 
 ## よく使うオプション

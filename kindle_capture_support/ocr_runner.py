@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import pikepdf
 from pdfminer.high_level import extract_text as extract_pdf_text
 
 from kindle_capture_support.book_corrections import (
@@ -202,6 +203,71 @@ def build_vision_ocr_helper(output_path: Path) -> None:
     if result.returncode != 0 or not output_path.exists():
         detail = result.stderr.strip() or "原因不明"
         raise RuntimeError(f"Vision OCRヘルパーをビルドできませんでした: {detail}")
+
+
+def _format_duration(seconds: float) -> str:
+    minutes, remainder = divmod(int(seconds), 60)
+    return f"{minutes}分{remainder:02d}秒" if minutes else f"{remainder}秒"
+
+
+def format_ocr_progress(done: int, total: int, elapsed: float) -> str:
+    """Describe OCR progress; the page count is omitted when unavailable."""
+    elapsed_text = f"経過 {_format_duration(elapsed)}"
+    if total <= 0:
+        return f"  OCR 処理中... {elapsed_text}"
+    if done >= total:
+        return f"  OCR {total}/{total} ページ (100%)  PDF を仕上げ中...  {elapsed_text}"
+    text = f"  OCR {done}/{total} ページ ({done * 100 // total}%)  {elapsed_text}"
+    # 並列処理のため、最初の数ページだけでは残り時間を見積もれない。
+    if done >= max(5, total // 20):
+        text += f"  残り約 {_format_duration(elapsed / done * (total - done))}"
+    return text
+
+
+def run_with_ocr_progress(
+    command: list[str],
+    environment: dict[str, str],
+    timeout: float,
+    artifact_dir: Path,
+    total_pages: int,
+) -> subprocess.CompletedProcess[str]:
+    """Run OCRmyPDF while reporting the pages its plugin has finished."""
+    interactive = sys.stdout.isatty()
+    started_at = time.monotonic()
+    last_decile = 0
+    with subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+    ) as process:
+        try:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    elapsed = time.monotonic() - started_at
+                    if elapsed >= timeout:
+                        raise
+                done = sum(1 for _ in artifact_dir.glob("*.quality.json"))
+                message = format_ocr_progress(done, total_pages, elapsed)
+                if interactive:
+                    print(f"\r\033[K{message}", end="", flush=True)
+                elif total_pages > 0 and done * 10 // total_pages > last_decile:
+                    # ログへの出力では、10% ごとに 1 行だけ残す。
+                    last_decile = done * 10 // total_pages
+                    print(message, flush=True)
+        except BaseException:
+            process.kill()
+            raise
+        finally:
+            if interactive:
+                print("\r\033[K", end="", flush=True)
+    return subprocess.CompletedProcess(
+        command, process.returncode, stdout, stderr
+    )
 
 
 def make_pdf_searchable(
@@ -428,12 +494,19 @@ def make_pdf_searchable(
             )
 
         try:
-            result = subprocess.run(
+            total_pages = 0
+            if readaloud_text_layer:
+                try:
+                    with pikepdf.open(input_pdf) as pdf:
+                        total_pages = len(pdf.pages)
+                except (OSError, pikepdf.PdfError):
+                    pass
+            result = run_with_ocr_progress(
                 run_cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                env=ocr_environment,
+                ocr_environment,
+                timeout_seconds,
+                artifact_dir,
+                total_pages,
             )
         except subprocess.TimeoutExpired:
             print(
